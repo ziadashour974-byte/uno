@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>لمّة كروت - UNO</title>
-<script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.4/dist/mqtt.min.js"></script>
 <style>
 :root {
   --r: #e62e2d;
@@ -43,20 +43,20 @@ body {
 }
 .top-bar > * { pointer-events: auto; }
 .icon-btn {
-  background: rgba(0, 0, 0, 0.45);
+  background: rgba(0, 0, 0, 0.48);
   backdrop-filter: blur(6px);
   color: #fff;
-  border: 1px solid rgba(255,255,255,0.2);
+  border: 1px solid rgba(255,255,255,0.22);
   border-radius: 12px;
   padding: 8px 12px;
-  font-size: 16px;
+  font-size: 15px;
   cursor: pointer;
   font-weight: 700;
   transition: transform 0.15s, background 0.15s;
 }
-.icon-btn:hover { background: rgba(0, 0, 0, 0.65); transform: scale(1.05); }
+.icon-btn:hover { background: rgba(0, 0, 0, 0.7); transform: scale(1.05); }
 .room-badge {
-  background: rgba(0, 0, 0, 0.55);
+  background: rgba(0, 0, 0, 0.58);
   padding: 6px 14px;
   border-radius: 20px;
   font-size: 13px;
@@ -136,6 +136,15 @@ input:focus, select:focus { border-color: var(--b); }
   border: 2px dashed #bbb;
   margin: 10px 0;
   cursor: pointer;
+}
+.diag-note {
+  margin-top: 10px;
+  font-size: 12px;
+  color: #666;
+  background: #f6f7fa;
+  padding: 8px 10px;
+  border-radius: 10px;
+  line-height: 1.5;
 }
 
 /* ================= UNO CARD DESIGN ================= */
@@ -506,9 +515,9 @@ const E = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', 
 const enc = c => c.c + c.v;
 const dec = s => ({ c: s[0], v: s.slice(1) });
 
-let client = null, online = false, isHost = false;
+let client = null, bc = null, online = false, isHost = false, localOnly = false;
 let myId = 'u_' + Math.random().toString(36).slice(2, 10);
-let G = null, V = null, pick = null, botT = null, pingT = null;
+let G = null, V = null, pick = null, botT = null, pingT = null, diagLog = [];
 let pName = localStorage.getItem('kn') || '';
 let L = { mode: 'ffa', n: ['أنا', 'سارة', 'عمر', 'ليلى'], h: [1, 0, 0, 0] };
 let code = '', lobby = { pl: [], mode: 'ffa' };
@@ -588,7 +597,8 @@ function cleanupNet() {
   clearTimeout(botT);
   clearInterval(pingT);
   if (client) { try { client.end(true); } catch (e) {} client = null; }
-  online = false; isHost = false;
+  if (bc) { try { bc.close(); } catch (e) {} bc = null; }
+  online = false; isHost = false; localOnly = false;
   $('top-info').innerHTML = '';
   $('home-btn').style.display = 'none';
 }
@@ -606,7 +616,7 @@ function menu() {
 
     <div class="panel">
       <h3>🌐 العب أونلاين مع صحابك</h3>
-      <p style="font-size:13px;color:#555;margin:0 0 12px">اعمل غرفة في ثانية وابعت الكود لصحابك يدخلوا من أي متصفح أو موبايل.</p>
+      <p style="font-size:13px;color:#555;margin:0 0 12px">اعمل غرفة وابعت الكود لصحابك يدخلوا من أي متصفح أو موبايل.</p>
       <button class="btn primary" id="mk">➕ اعمل غرفة جديدة</button>
       <div class="row" style="margin-top:10px">
         <input id="cd" placeholder="كود الغرفة (4 حروف)" maxlength="4" style="direction:ltr;text-transform:uppercase;text-align:center;font-weight:800;letter-spacing:3px">
@@ -667,50 +677,111 @@ function localSetup() {
   };
 }
 
-/* ================= FAST MQTT WEBSOCKET MULTIPLAYER ================= */
+/* ================= MULTI-CHANNEL ONLINE LAYER ================= */
 const BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
-  'wss://broker.hivemq.com:8884/mqtt'
+  'wss://broker.hivemq.com:8884/mqtt',
+  'wss://test.mosquitto.org:8081/mqtt'
 ];
-const TOPIC_BASE = 'lamma-uno-eg-v1/';
+const TOPIC_BASE = 'lamma-uno-eg-v2/';
+
+function setupLocalBroadcast(roomCode, onMsg) {
+  if (typeof BroadcastChannel === 'undefined') return;
+  try {
+    bc = new BroadcastChannel('lamma-uno-' + roomCode);
+    bc.onmessage = ev => {
+      if (ev && ev.data) onMsg(ev.data);
+    };
+  } catch (e) {}
+}
+
+function sendLocalBroadcast(msg) {
+  if (bc) {
+    try { bc.postMessage(msg); } catch (e) {}
+  }
+}
 
 function connectBroker(idx = 0, onReady, onFail) {
+  if (idx === 0) diagLog = [];
   if (typeof mqtt === 'undefined') {
-    return onFail('مكتبة الاتصال محملتش، اتأكد من الإنترنت.');
+    return onFail('مكتبة الاتصال لم تُحمّل. تأكد من الإنترنت أو قفل مانع الإعلانات/السكربتات.', ['mqtt-script-missing']);
   }
   if (idx >= BROKERS.length) {
-    return onFail('تعذر الاتصال بسيرفر اللعب الأونلاين، جرب شبكة تانية.');
+    return onFail('شبكتك الحالية قفلت اتصالات الـ WebSockets الخارجية أو السيرفرات مش بترد دلوقتي.', diagLog);
   }
-  let connected = false;
+
+  let settled = false;
+  const hostLabel = new URL(BROKERS[idx]).hostname;
   const c = mqtt.connect(BROKERS[idx], {
     clientId: 'uno_' + Math.random().toString(16).slice(2, 10),
     clean: true,
-    connectTimeout: 4500,
-    reconnectPeriod: 2000
+    connectTimeout: 4000,
+    reconnectPeriod: 0
   });
 
-  const fallbackTimer = setTimeout(() => {
-    if (!connected) {
-      try { c.end(true); } catch (e) {}
-      connectBroker(idx + 1, onReady, onFail);
-    }
-  }, 4800);
+  const timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    diagLog.push(hostLabel + ': timeout');
+    try { c.end(true); } catch (e) {}
+    connectBroker(idx + 1, onReady, onFail);
+  }, 4200);
 
   c.on('connect', () => {
-    if (connected) return;
-    connected = true;
-    clearTimeout(fallbackTimer);
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
     client = c;
     onReady(c);
   });
 
-  c.on('error', () => {
-    if (!connected) {
-      clearTimeout(fallbackTimer);
-      try { c.end(true); } catch (e) {}
-      connectBroker(idx + 1, onReady, onFail);
+  c.on('error', err => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    diagLog.push(hostLabel + ': ' + (err && err.message ? err.message : 'ws-blocked'));
+    try { c.end(true); } catch (e) {}
+    connectBroker(idx + 1, onReady, onFail);
+  });
+}
+
+function enterLocalTabRoomFallback(roomCode, hostFlag) {
+  cleanupNet();
+  code = roomCode;
+  online = true;
+  localOnly = true;
+  isHost = hostFlag;
+  $('home-btn').style.display = 'block';
+
+  const actTopic = TOPIC_BASE + roomCode + '/act';
+  const stateTopic = TOPIC_BASE + roomCode + '/state';
+
+  setupLocalBroadcast(roomCode, packet => {
+    if (!packet || packet.room !== roomCode) return;
+    if (packet.channel === actTopic && isHost) {
+      handleClientMsg(packet.payload);
+    } else if (packet.channel === stateTopic && !isHost) {
+      V = packet.payload;
+      render();
     }
   });
+
+  if (isHost) {
+    lobby = { pl: [{ p: myId, n: pName || 'المضيف' }], mode: 'ffa' };
+    broadcastState();
+    renderLobby();
+    pingT = setInterval(broadcastState, 2000);
+  } else {
+    app.innerHTML = `<div class="screen-wrap"><div class="panel" style="text-align:center">
+      <h3>⚡ جاري الربط مع التبويب المفتوح...</h3>
+      <p style="color:#666;font-size:13px">لو بتلعب مع صاحبك على جهاز تاني، تأكد إن الشبكة مش قافلة WebSocket.</p>
+    </div></div>`;
+    const sendJoin = () => {
+      if (!V) sendLocalBroadcast({ room: roomCode, channel: actTopic, payload: { sender: myId, t: 'join', n: pName || 'لاعب' } });
+    };
+    sendJoin();
+    pingT = setInterval(sendJoin, 1200);
+  }
 }
 
 function createRoom() {
@@ -718,11 +789,11 @@ function createRoom() {
   code = Array.from({ length: 4 }, () => 'abcdefghjkmnpqrstuvwxyz23456789'[Math.random() * 31 | 0]).join('');
   app.innerHTML = `<div class="screen-wrap"><div class="panel" style="text-align:center">
     <h3>⚡ جاري تجهيز الغرفة...</h3>
-    <p style="color:#666;font-size:13px">ثواني وهتفتح معاك</p>
+    <p style="color:#666;font-size:13px">بنجرب أسرع سيرفر متاح دلوقتي</p>
   </div></div>`;
 
   connectBroker(0, c => {
-    online = true; isHost = true; G = null;
+    online = true; isHost = true; localOnly = false; G = null;
     lobby = { pl: [{ p: myId, n: pName || 'المضيف' }], mode: 'ffa' };
     $('home-btn').style.display = 'block';
 
@@ -730,20 +801,26 @@ function createRoom() {
     c.subscribe(actTopic);
     c.on('message', (topic, payload) => {
       if (topic !== actTopic) return;
-      try {
-        const msg = JSON.parse(payload.toString());
-        handleClientMsg(msg);
-      } catch (e) {}
+      try { handleClientMsg(JSON.parse(payload.toString())); } catch (e) {}
+    });
+
+    setupLocalBroadcast(code, packet => {
+      if (packet && packet.room === code && packet.channel === actTopic) {
+        handleClientMsg(packet.payload);
+      }
     });
 
     broadcastState();
     renderLobby();
     pingT = setInterval(broadcastState, 2500);
-  }, errMsg => {
+  }, (errMsg, logs) => {
+    const curCode = code;
     app.innerHTML = `<div class="screen-wrap"><div class="panel" style="text-align:center">
-      <h3>مقدرناش نعمل الغرفة</h3>
-      <p style="color:#555;font-size:14px">${E(errMsg)}</p>
-      <button class="btn primary" onclick="createRoom()">جرّب تاني</button>
+      <h3>مقدرناش نعمل غرفة أونلاين خارجية</h3>
+      <p style="color:#555;font-size:14px;margin:6px 0">${E(errMsg)}</p>
+      <div class="diag-note"><b>تشخيص الاتصال:</b><br>${E((logs || []).join(' | ') || 'غير متاح')}</div>
+      <button class="btn primary" style="margin-top:12px" onclick="createRoom()">🔄 إعادة المحاولة</button>
+      <button class="btn green" style="margin-top:8px" onclick="enterLocalTabRoomFallback('${E(curCode)}', true)">💻 فتح غرفة على نفس المتصفح (للتجربة)</button>
       <button class="btn sec" style="margin-top:8px" onclick="menu()">رجوع</button>
     </div></div>`;
   });
@@ -758,7 +835,7 @@ function joinRoom(cCode) {
   </div></div>`;
 
   connectBroker(0, c => {
-    online = true; isHost = false; V = null;
+    online = true; isHost = false; localOnly = false; V = null;
     $('home-btn').style.display = 'block';
 
     const stateTopic = TOPIC_BASE + code + '/state';
@@ -777,6 +854,13 @@ function joinRoom(cCode) {
         V = JSON.parse(payload.toString());
         render();
       } catch (e) {}
+    });
+
+    setupLocalBroadcast(code, packet => {
+      if (packet && packet.room === code && packet.channel === stateTopic) {
+        V = packet.payload;
+        render();
+      }
     });
 
     sendJoin();
@@ -813,9 +897,12 @@ function lobbySnapshot() {
 }
 
 function broadcastState() {
-  if (!online || !isHost || !client || !client.connected) return;
-  const payload = JSON.stringify(G ? snap() : lobbySnapshot());
-  client.publish(TOPIC_BASE + code + '/state', payload, { retain: true });
+  if (!online || !isHost) return;
+  const snapObj = G ? snap() : lobbySnapshot();
+  sendLocalBroadcast({ room: code, channel: TOPIC_BASE + code + '/state', payload: snapObj });
+  if (client && client.connected) {
+    client.publish(TOPIC_BASE + code + '/state', JSON.stringify(snapObj), { retain: true });
+  }
 }
 
 /* ================= UNO GAME ENGINE (HOST) ================= */
@@ -1002,8 +1089,12 @@ function bot() {
 
 function act(seat, a) {
   if (isHost) hostAct(seat, a);
-  else if (client && client.connected) {
-    client.publish(TOPIC_BASE + code + '/act', JSON.stringify({ ...a, sender: myId }));
+  else {
+    const payload = { ...a, sender: myId };
+    sendLocalBroadcast({ room: code, channel: TOPIC_BASE + code + '/act', payload });
+    if (client && client.connected) {
+      client.publish(TOPIC_BASE + code + '/act', JSON.stringify(payload));
+    }
   }
 }
 
@@ -1067,7 +1158,7 @@ function renderLobby() {
 
   app.innerHTML = `
   <div class="screen-wrap">
-    <h1 class="logo">🃏 غرفة الأونلاين</h1>
+    <h1 class="logo">🃏 غرفة ${localOnly ? 'محلية' : 'الأونلاين'}</h1>
     <div class="panel">
       <p style="text-align:center;margin:0;color:#555;font-size:14px">ابعت الكود لصحابك (اضغط للنسخ)</p>
       <div class="code-box" id="copy-code">${rCode}</div>
