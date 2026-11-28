@@ -779,7 +779,8 @@ function joinRoom(cCode) {
   </div></div>`;
 
   subscribeRoom(code, pkt => {
-    if (!pkt || pkt.type !== 'state') return;
+    if (!pkt || pkt.type !== 'state' || !pkt.data) return;
+    if (V && typeof V.seq === 'number' && typeof pkt.data.seq === 'number' && pkt.data.seq < V.seq) return;
     netStatus = 'ok';
     V = pkt.data;
     render();
@@ -804,13 +805,16 @@ function handleClientMsg(d) {
     broadcastState();
     return;
   }
-  if (!G) return;
+  if (!G || G.over !== null) return;
   const s = G.s.findIndex(x => x.p === d.sender);
-  if (s >= 0) hostAct(s, d);
+  if (s < 0) return;
+  if (typeof d.turn === 'number' && d.turn !== G.cur) return;
+  hostAct(s, d);
 }
 
 function lobbySnapshot() {
-  return { ph: 'lobby', code, m: lobby.mode, n: lobby.pl.map(p => p.n), p: lobby.pl.map(p => p.p) };
+  stateSeq++;
+  return { seq: stateSeq, ph: 'lobby', code, m: lobby.mode, n: lobby.pl.map(p => p.n), p: lobby.pl.map(p => p.p) };
 }
 
 function broadcastState() {
@@ -875,8 +879,11 @@ function drawC(i, n) {
   if (G.h[i].length > 1) G.unoCalled[i] = false;
 }
 
+let stateSeq = 0;
 function snap() {
+  stateSeq++;
   return {
+    seq: stateSeq,
     ph: 'play', m: G.m,
     n: G.s.map(s => s.n),
     k: G.s.map(s => s.k),
@@ -949,7 +956,12 @@ function pass() {
 }
 
 function hostAct(s, a) {
-  if (!G || G.over !== null) return;
+  if (!G || G.over !== null || s < 0 || s >= 4) return;
+  if (a.t === 'show' && G.cv && s === G.cur) {
+    G.cv = false;
+    return sync();
+  }
+  if (G.cv) return;
   if (a.t === 'uno' && s === G.cur && G.h[s].length <= 2) {
     G.unoCalled[s] = true;
     G.msg = `${G.s[s].n} صاح: UNO! 🔔`;
@@ -958,10 +970,13 @@ function hostAct(s, a) {
   if (s !== G.cur) return;
   const h = G.h[s];
   if (a.t === 'play') {
-    const c = h[a.i];
-    if (!c || !okc(c) || (G.drew && a.i !== h.length - 1)) return;
+    const idx = +a.i;
+    if (!Number.isInteger(idx) || idx < 0 || idx >= h.length) return;
+    const c = h[idx];
+    if (!c || !okc(c)) return;
+    if (G.drew && idx !== h.length - 1) return;
     if (c.c === 'w' && !COL.includes(a.c)) return;
-    play(s, a.i, a.c);
+    play(s, idx, a.c);
   } else if (a.t === 'draw' && !G.drew) {
     drawC(s, 1);
     const c = h[h.length - 1];
@@ -973,15 +988,14 @@ function hostAct(s, a) {
     }
   } else if (a.t === 'pass' && G.drew) {
     pass();
-  } else if (a.t === 'show' && G.cv) {
-    G.cv = false;
-    sync();
   }
 }
 
 function bot() {
-  const i = G.cur, h = G.h[i];
-  if (G.over !== null) return;
+  if (!G || G.over !== null) return;
+  const i = G.cur;
+  if (!G.s[i] || G.s[i].k !== 'b') return;
+  const h = G.h[i];
   if (!h.some(okc)) {
     drawC(i, 1);
     const c = h[h.length - 1];
@@ -1001,9 +1015,17 @@ function bot() {
   play(i, j, col);
 }
 
+let actionLock = false;
+let lastTurnSent = -1;
 function act(seat, a) {
-  if (isHost) hostAct(seat, a);
-  else sendPacket(code, { type: 'act', data: { ...a, sender: myId } });
+  if (!V || V.ph !== 'play' || V.over !== null) return;
+  const myIdx = online ? V.p.indexOf(myId) : seat;
+  if (myIdx < 0 || myIdx !== V.cur) return;
+  if (actionLock) return;
+  actionLock = true;
+  setTimeout(() => { actionLock = false; }, 220);
+  if (isHost) hostAct(myIdx, a);
+  else sendPacket(code, { type: 'act', data: { ...a, sender: myId, turn: V.cur, seq: V.seq } });
 }
 
 /* ================= VISUAL EFFECTS & SOUND TRIGGERS ================= */
@@ -1100,10 +1122,16 @@ function renderLobby() {
     </div>
   </div>`;
 
-  $('copy-code').onclick = () => {
-    navigator.clipboard?.writeText(rCode);
-    alert('تم نسخ كود الغرفة: ' + rCode);
+  const copyFn = () => {
+    try { navigator.clipboard?.writeText(rCode); } catch (e) {}
+    const el = $('copy-code');
+    if (el) {
+      const prev = el.style.borderColor;
+      el.style.borderColor = '#1ea34a';
+      setTimeout(() => { el.style.borderColor = prev || '#bbb'; }, 700);
+    }
   };
+  $('copy-code').onclick = copyFn;
 
   if (isHost) {
     $('mode').value = lobby.mode;
@@ -1146,6 +1174,7 @@ function render() {
 
   const cur = V.cur;
   const mySeat = online ? V.p.indexOf(myId) : (V.k[cur] === 'l' && !V.cv ? cur : 0);
+  if (mySeat !== cur) pick = null;
   const baseSeat = mySeat >= 0 ? mySeat : 0;
   fx(mySeat);
 
