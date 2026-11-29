@@ -662,9 +662,11 @@ const RELAY_BASE = "https://ntfy.sh/lamma_uno_2026_";
 let es                     = null;
 let bc                          = null;
 
+const WS_URL=""; // حط هنا رابط السيرفر بتاعك: wss://uno-relay.اسمك.workers.dev
+let ws=null,wsT=0;
 const BROKERS=["wss://broker.emqx.io:8084/mqtt","wss://broker.hivemq.com:8884/mqtt","wss://test.mosquitto.org:8081"];
 let mq=[],seen=new Set();
-function cleanupNet(){try{es&&es.close()}catch(e){}es=null;try{bc&&bc.close()}catch(e){}bc=null;mq.forEach(x=>{try{x.c.end(true)}catch(e){}});mq=[];seen=new Set()}
+function cleanupNet(){clearTimeout(wsT);{const w=ws;ws=null;try{w&&w.close()}catch(e){}}try{es&&es.close()}catch(e){}es=null;try{bc&&bc.close()}catch(e){}bc=null;mq.forEach(x=>{try{x.c.end(true)}catch(e){}});mq=[];seen=new Set()}
 function mkRecv(onPacket){return p=>{if(!p||typeof p!=="object")return;if(p._i){if(seen.has(p._i))return;seen.add(p._i);if(seen.size>400)seen=new Set([...seen].slice(-200))}onPacket(p)}}
 function setupLocalChannel(room,recv){if(typeof BroadcastChannel==="undefined")return;try{bc=new BroadcastChannel("lamma-uno-"+room);bc.onmessage=ev=>{if(ev&&ev.data)recv(ev.data)}}catch(e){}}
 function sendPacket(room,packet){
@@ -672,10 +674,12 @@ function sendPacket(room,packet){
   const body=JSON.stringify(packet);let sent=false;
   if(bc){try{bc.postMessage(packet)}catch(e){}}
   mq.forEach(x=>{if(x.c.connected){try{x.c.publish(x.t,body,{qos:0});sent=true}catch(e){}}});
+  if(WS_URL){if(ws&&ws.readyState===1){try{ws.send(body);sent=true}catch(e){}}return Promise.resolve(sent)}
   return fetch(RELAY_BASE+room,{method:"POST",body}).then(r=>r.ok||sent).catch(()=>sent);
 }
 function subscribeRoom(room,onPacket,onStatus){
   const recv=mkRecv(onPacket);setupLocalChannel(room,recv);
+  if(WS_URL){const open=()=>{let w;try{w=new WebSocket(WS_URL+(WS_URL.includes("?")?"&":"?")+"r=lu-"+room)}catch(e){return onStatus("err")}ws=w;w.onopen=()=>onStatus("ok");w.onmessage=ev=>{try{recv(JSON.parse(ev.data))}catch(e){}};w.onclose=()=>{if(ws===w){onStatus("err");wsT=setTimeout(open,1200)}};w.onerror=()=>{}};open();return}
   if(typeof mqtt!=="undefined")BROKERS.forEach(u=>{try{const c=mqtt.connect(u,{clientId:"lu_"+Math.random().toString(16).slice(2,10),reconnectPeriod:2500,connectTimeout:8000,keepalive:30}),t="lamma_uno_2026/"+room;c.on("connect",()=>{c.subscribe(t,{qos:0});onStatus("ok")});c.on("message",(tp,m)=>{try{recv(JSON.parse(m.toString()))}catch(e){}});c.on("error",()=>{});mq.push({c,t})}catch(e){}});
   try{es=new EventSource(RELAY_BASE+room+"/sse");es.onopen=()=>onStatus("ok");es.onmessage=ev=>{try{const w=JSON.parse(ev.data);if(w&&w.message)recv(JSON.parse(w.message))}catch(e){}};es.onerror=()=>onStatus("err")}catch(e){onStatus("err")}
 }
@@ -832,9 +836,9 @@ function render(){
 const setV=v=>{V=v;render()};
 
 // ---------- game control ----------
-function pushState(){if(!(online&&host&&code&&GR))return;const dt=Date.now()-lastSend;if(dt<900){if(!sendT)sendT=T(()=>{sendT=0;pushState()},900-dt);return}lastSend=Date.now();sendPacket(code,{type:"state",data:snap(GR)}).then(ok=>{if(ok){if(netSt!=="ok"){netSt="ok";render()}}else if(!sendT)sendT=T(()=>{sendT=0;pushState()},2500)})}
+function pushState(){if(!(online&&host&&code&&GR))return;const dt=Date.now()-lastSend;const gap=WS_URL?120:900;if(dt<gap){if(!sendT)sendT=T(()=>{sendT=0;pushState()},gap-dt);return}lastSend=Date.now();sendPacket(code,{type:"state",data:snap(GR)}).then(ok=>{if(ok){if(netSt!=="ok"){netSt="ok";render()}}else if(!sendT)sendT=T(()=>{sendT=0;pushState()},2500)})}
 function sync(){const g=GR;if(!g)return;setV(snap(g));pushState()}
-function schedBot(){const g=GR;if(!g||g.over!==null||g.s[g.cur].k!=="b")return;clearTimeout(botT);botT=T(()=>{const gg=GR;if(!gg||gg.over!==null)return;if(botMove(gg)){sync();schedBot()}},1300)}
+function schedBot(){const g=GR;if(!g||g.over!==null||g.s[g.cur].k!=="b")return;clearTimeout(botT);botT=T(()=>{const gg=GR;if(!gg||gg.over!==null)return;if(botMove(gg)){sync();schedBot()}},1000)}
 function lobbySnap(){return{seq:++lseq,ph:"lobby",code,m:lobby.mode,n:lobby.pl.map(p=>p.n),p:lobby.pl.map(p=>p.p)}}
 function broadcastLobby(){if(!online||!host)return;const d=lobbySnap();setV(d);sendPacket(code,{type:"state",data:d}).then(ok=>{if(ok&&netSt!=="ok"){netSt="ok";render()}})}
 function stopNet(){cleanupNet();clearTimeout(botT);clearInterval(pingT);online=host=false;code="";GR=null;lseq=0;lobby={pl:[],mode:"ffa"};netSt="wait";prev=null;pile=[]}
